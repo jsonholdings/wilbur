@@ -122,6 +122,13 @@ MODELS: tuple[CatalogEntry, ...] = CORE + ALTERNATES + EXTENDED
 BY_NAME = {m.name: m for m in MODELS}
 DEFAULT_MODEL = next(m.name for m in CORE if m.role == "default")
 
+# The recommended config on a 2x RTX 3090 host (MODELS.md "Two-card default and
+# its fallback"), not the public install's default above. setup.sh checks that
+# both are pulled. 2.80.0: the dense 27b leads (164/164 in the 2026-11 bake-off,
+# 5.29 rounds per task); the 35B-A3B MoE, the 2.50.0-2.79.0 default, follows.
+HOST_DEFAULT_MODEL = "huihui_ai/qwen3.8-abliterated:27b"
+HOST_FALLBACK_MODEL = "huihui_ai/Qwen3.6-abliterated:35b-a3b-q8_0"
+
 DEFAULT_GIB = sum(m.gib for m in CORE)
 ALTERNATES_GIB = sum(m.gib for m in ALTERNATES)
 CORE_GIB = DEFAULT_GIB + ALTERNATES_GIB
