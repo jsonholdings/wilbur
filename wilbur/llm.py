@@ -29,6 +29,8 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Iterator
 
+from .xml_tools import QWEN3_XML, RunawayGuard, XmlToolCallError, parse_tool_calls, prepare_messages
+
 TOOL_TAG_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 FENCED_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
@@ -406,6 +408,13 @@ class OllamaClient:
         self.backoff_base = backoff_base
         self._sleep = sleep
         self.constrained_tool_calls = False  # opt-in: Config.constrained_tool_calls
+        # "qwen3_xml" (Config.tool_call_format / catalog): send no `tools`, render
+        # them into the prompt and parse the model's XML calls here (xml_tools).
+        self.tool_call_format: str = "native"
+        # Longest unclosed <tool_call> (streamed pieces, ~tokens) before the
+        # stream is cut as a runaway. Config.xml_tool_call_max_tokens.
+        self.xml_tool_call_max_tokens: int = 8192
+        self._runaway: RunawayGuard | None = None
         # Sent on every /api/chat (Config.ollama_keep_alive): the chat request itself keeps the
         # model resident, with the same options it was loaded with, so nothing else has to.
         self.keep_alive: str = "30m"
@@ -569,6 +578,7 @@ class OllamaClient:
         tool_calls: list[dict[str, Any]] = []
         final: dict[str, Any] = {}
         thinking_cut = False
+        runaway = False
         phase = ""
         started = self._clock()
         last_byte = started
@@ -623,6 +633,9 @@ class OllamaClient:
                         self._progress("writing")
                     if self.on_content is not None:
                         self.on_content(message["content"])
+                    if self._runaway is not None and self._runaway.feed(message["content"]):
+                        runaway = True
+                        break
                 tool_calls.extend(message.get("tool_calls") or [])
                 final = chunk  # a server that ignores stream=True sends one object
                 if chunk.get("done"):
@@ -647,8 +660,32 @@ class OllamaClient:
                         "tool_calls": tool_calls},
             "prompt_eval_count": final.get("prompt_eval_count") or 0,
             "eval_count": (len(thinking) if thinking_cut else final.get("eval_count") or 0),
-            "done_reason": "think_budget" if thinking_cut else final.get("done_reason") or "",
+            "done_reason": ("think_budget" if thinking_cut else "tool_call_runaway" if runaway
+                            else final.get("done_reason") or ""),
         }
+
+    def _xml_mode(self, tools: list[dict[str, Any]] | None, constrained: bool) -> bool:
+        """True when this turn's tool calls are rendered and parsed here
+        (tool_call_format "qwen3_xml") instead of by the server."""
+        return self.tool_call_format == QWEN3_XML and bool(tools) and not constrained
+
+    def _arm_runaway(self, xml: bool) -> None:
+        self._runaway = RunawayGuard(self.xml_tool_call_max_tokens) if xml else None
+
+    def _xml_calls(self, data: dict[str, Any], content: str,
+                   tools: list[dict[str, Any]], prefix: str) -> tuple[list[ToolCall], str]:
+        """Calls parsed from the reply text. A runaway or unreadable call raises
+        a "could not parse tool call" error, which the Agent's R1 retry handles."""
+        self._runaway = None
+        if data.get("done_reason") == "tool_call_runaway":
+            raise RuntimeError(
+                f"{prefix}: could not parse tool call: <tool_call> still open after "
+                f"{self.xml_tool_call_max_tokens} tokens (runaway generation cut)")
+        try:
+            parsed, rest = parse_tool_calls(content, tools)
+        except XmlToolCallError as exc:
+            raise RuntimeError(f"{prefix}: could not parse tool call: {exc}") from None
+        return [ToolCall(name=name, arguments=args) for name, args in parsed], rest
 
     def chat(
         self,
@@ -680,11 +717,15 @@ class OllamaClient:
         if think is False:
             payload["think"] = False
         force_constrained = bool(constrained and tools)
-        if tools and not force_constrained:
-            payload["tools"] = tools
         constrained = force_constrained or bool(self.constrained_tool_calls and tools)
+        xml = self._xml_mode(tools, constrained)
+        if xml:
+            payload["messages"] = prepare_messages(messages, tools or [])
+        elif tools and not force_constrained:
+            payload["tools"] = tools
         if constrained:
             payload["format"] = tool_call_schema(tools or [])
+        self._arm_runaway(xml)
 
         request = urllib.request.Request(
             f"{self.base_url}/api/chat",
@@ -707,6 +748,8 @@ class OllamaClient:
             calls.append(ToolCall(name=fn.get("name", ""), arguments=args,
                                   call_id=raw.get("id", "")))
 
+        if xml and not calls:
+            calls, content = self._xml_calls(data, content, tools or [], "ollama")
         if constrained and not calls:
             names = known_tools or {(t.get("function") or t).get("name", "") for t in tools or []}
             parsed = parse_constrained_reply(content, names)

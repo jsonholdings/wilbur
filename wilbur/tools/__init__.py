@@ -44,6 +44,11 @@ def build_registry(include_task: bool = True, config: Any = None) -> dict[str, A
     if getattr(config, "browser_tools", False):
         from .browser import build_browser_tools
         tools.extend(build_browser_tools())
+    # tool-mcp-client: default off; only allow-listed tools of configured
+    # stdio servers enter the schema (wilbur/mcp, capped at mcp_max_tools).
+    if getattr(config, "mcp_client", False):
+        from ..mcp import mcp_tools
+        tools.extend(mcp_tools(config))
     if include_task:
         from .task import Task
         tools.append(Task())

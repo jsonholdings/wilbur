@@ -7,6 +7,8 @@ read all twelve ~4.7k-token modules in ONE reply. The round's results
 again: 7 compactions in 359 s, 96 reads, 0 edits. Reads past the budget in a
 round are now held back with a note; the first read of a round always runs.
 """
+import pytest
+
 from wilbur.llm import Reply, ToolCall
 
 from conftest import say
@@ -60,3 +62,36 @@ def test_a_single_oversized_read_still_runs(make_agent, tmp_path):
     agent.run("read it")
     assert not [k for k, _ in events if k == "tool_deferred"]
     assert "module 0" in [m for m in client.seen[-1] if m.get("role") == "tool"][0]["content"]
+
+
+# 2.79.0 gate (2026-11-28): at num_ctx 32768 the admitted reads ended 16 tokens
+# under the budget, so the held-back notes appended after each check could tip
+# the next round into a compaction. Sweep the window so a read admitted at the
+# edge is always hit: the notes of later reads must be reserved for.
+@pytest.mark.parametrize("num_ctx", range(NUM_CTX - 4_096, NUM_CTX + 1, 128))
+def test_held_back_notes_never_tip_the_round_into_compaction(make_agent, tmp_path, num_ctx):
+    names = _modules(tmp_path)
+    agent, client = make_agent([_read_all(names), say("done")], num_ctx=num_ctx)
+    events = []
+    agent.on_event = lambda kind, data: events.append((kind, data))
+    agent.run("read them")
+    assert "compact" not in [k for k, _ in events]
+    assert agent._prompt_size() <= agent._compact_budget()
+
+
+def test_reserved_note_covers_a_longer_later_note(make_agent):
+    """The reserve is measured from the current read's note; a later note can be
+    longer (another tool name, a five-digit token figure). The slack must cover
+    that, and the case must really be longer, or the slack is untested."""
+    from wilbur.agent import DEFERRED_NOTE_SLACK_TOKENS
+    from wilbur.context import estimate_tokens
+    agent, _ = make_agent([say("done")], num_ctx=NUM_CTX)
+    short_call = ToolCall(name="grep", arguments={"pattern": "x"})
+    long_call = ToolCall(name="list_files", arguments={"path": "."})
+    short = agent._tool_message(short_call, "x")
+    long = agent._tool_message(long_call, "x" * 48_000)
+    measured = estimate_tokens([agent._tool_message(short_call, agent._deferred_read_note(short))])
+    later = estimate_tokens([agent._tool_message(long_call, agent._deferred_read_note(long))])
+    assert later > measured  # the longer note is real, so the slack is exercised
+    assert later <= agent._deferred_note_reserve(short_call, short)
+    assert agent._deferred_note_reserve(short_call, short) == measured + DEFERRED_NOTE_SLACK_TOKENS

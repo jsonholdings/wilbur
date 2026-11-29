@@ -42,6 +42,7 @@ from .llm import (
     _is_timeout,
     _lenient_json_loads,
     parse_constrained_reply,
+    prepare_messages,
     recover_tool_calls,
     tool_call_schema,
 )
@@ -131,6 +132,7 @@ class OpenAIClient(OllamaClient):
         timings: dict[str, Any] = {}
         finish = ""
         thinking_cut = False
+        runaway = False
         phase = ""
         last_byte = self._clock()
         try:
@@ -195,6 +197,9 @@ class OpenAIClient(OllamaClient):
                             self._progress("writing")
                         if self.on_content is not None:
                             self.on_content(delta["content"])
+                        if self._runaway is not None and self._runaway.feed(delta["content"]):
+                            runaway = True
+                            break
                     for pos, frag in enumerate(delta.get("tool_calls") or []):
                         index = frag.get("index", pos)
                         slot = calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
@@ -210,6 +215,8 @@ class OpenAIClient(OllamaClient):
                             slot["arguments"] = json.dumps(args)
                     if choice.get("finish_reason"):
                         finish = choice["finish_reason"]
+                if runaway:
+                    break
                 if (think_budget > 0 and len(thinking) > think_budget
                         and not content and not calls):
                     thinking_cut = True
@@ -246,7 +253,8 @@ class OpenAIClient(OllamaClient):
                         "tool_calls": tool_calls},
             "prompt_eval_count": prompt_tokens,
             "eval_count": eval_tokens,
-            "done_reason": "think_budget" if thinking_cut else _FINISH_TO_DONE.get(finish, finish),
+            "done_reason": ("think_budget" if thinking_cut else "tool_call_runaway" if runaway
+                            else _FINISH_TO_DONE.get(finish, finish)),
         }
 
     def chat(
@@ -277,14 +285,18 @@ class OpenAIClient(OllamaClient):
         if think is False:
             payload["chat_template_kwargs"] = {"enable_thinking": False}
         force_constrained = bool(constrained and tools)
-        if tools and not force_constrained:
-            payload["tools"] = tools
         constrained = force_constrained or bool(self.constrained_tool_calls and tools)
+        xml = self._xml_mode(tools, constrained)
+        if xml:
+            payload["messages"] = to_openai_messages(prepare_messages(messages, tools or []))
+        elif tools and not force_constrained:
+            payload["tools"] = tools
         if constrained:
             payload["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {"name": "tool_reply", "strict": True,
                                 "schema": tool_call_schema(tools or [])}}
+        self._arm_runaway(xml)
 
         request = urllib.request.Request(
             f"{self.base_url}/v1/chat/completions",
@@ -312,6 +324,8 @@ class OpenAIClient(OllamaClient):
             calls.append(ToolCall(name=fn.get("name", ""), arguments=args,
                                   call_id=raw.get("id", "")))
 
+        if xml and not calls:
+            calls, content = self._xml_calls(data, content, tools or [], "openai backend")
         if constrained and not calls:
             names = known_tools or {(t.get("function") or t).get("name", "") for t in tools or []}
             parsed = parse_constrained_reply(content, names)

@@ -133,6 +133,25 @@ CORE_DISK_GIB = CORE_GIB + STAGING_HEADROOM_GIB
 DEFAULT_DISK_GIB = DEFAULT_GIB + STAGING_HEADROOM_GIB
 
 
+# Models whose tool calls Wilbur renders and parses itself (xml_tools), matched
+# case-insensitively as a substring of the model name. Qwen3-Coder-Next GGUFs
+# ship no Ollama PARSER, and the server's own conversion of their XML calls
+# failed in the 2026-11-27 bake-off (empty arguments, runaway turns). The
+# library `qwen3-coder` tags keep Ollama's native parser.
+TOOL_CALL_FORMATS: tuple[tuple[str, str], ...] = (
+    ("qwen3-coder-next", "qwen3_xml"),
+)
+
+
+def tool_call_format_for(model: str) -> str:
+    """The catalog's tool_call_format for `model`: "qwen3_xml" or "native"."""
+    lowered = (model or "").lower()
+    for needle, fmt in TOOL_CALL_FORMATS:
+        if needle in lowered:
+            return fmt
+    return "native"
+
+
 def model_names(include: str = "all") -> list[str]:
     """Names to pull, in pull order.
 

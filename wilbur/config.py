@@ -177,6 +177,13 @@ class Config:
     # XML tool parser never runs), then falls back to the 2.62.0 note retry;
     # "native" is the 2.62.0 policy (note retry only).
     tool_call_mode: str = "auto"
+    # How tool calls travel (xml_tools): "" takes the model catalog's choice
+    # (catalog.tool_call_format_for), "native" lets the server parse them,
+    # "qwen3_xml" sends no `tools` and parses Qwen3-Coder XML calls in Wilbur.
+    tool_call_format: str = ""
+    # qwen3_xml only: an unclosed <tool_call> longer than this many streamed
+    # tokens is cut as a runaway and retried (R1). 0 = no cap.
+    xml_tool_call_max_tokens: int = 8192
     critic_pass: bool = False         # opt-in: one extra model call reviews each write
     checkpoints: bool = True          # snapshot files before each write, per user turn; /rewind (wilbur.checkpoints)
     checkpoints_max_mb: int = 200     # per-project cap on checkpoint storage; oldest turns pruned first
@@ -339,6 +346,14 @@ class Config:
     # False = the pre-guard behaviour.
     safety_guard: bool = True
     outbound_allow: list[str] = field(default_factory=list)
+    # tool-mcp-client (wilbur/mcp): stdio MCP servers, default off. Each entry
+    # of mcp_servers is {"command": [...], "allow": [tool names/patterns],
+    # "read_only": [...], "env": {...}, "timeout": s}; a server with no allow
+    # list is never started. Tools are named mcp__<server>__<tool>.
+    mcp_client: bool = False
+    mcp_servers: dict = field(default_factory=dict)
+    mcp_timeout_s: float = 30.0
+    mcp_max_tools: int = 8
     denied_bash: list[str] = field(default_factory=lambda: [
         "rm -rf /", "mkfs", "dd if=", ":(){", "shutdown", "reboot",
     ])
@@ -361,8 +376,8 @@ class Config:
     _INT_MINIMUMS = (("tool_failure_block_at", 1), ("tool_failure_stop_at", 1),
                      ("stuck_limit", 1), ("auto_continue_max", 0),
                      ("empty_reply_retries", 0), ("runaway_content_chars", 0),
-                     ("batch_nudge_after", 0), ("diagnostics_max_lines", 1),
-                     ("diagnostics_max_chars", 200))
+                     ("batch_nudge_after", 0), ("xml_tool_call_max_tokens", 0), ("diagnostics_max_lines", 1),
+                     ("diagnostics_max_chars", 200), ("mcp_max_tools", 0))
 
     def validate(self) -> None:
         """Fail fast on a config value no use-site can work with; clamp an
@@ -373,6 +388,11 @@ class Config:
         if self.tool_call_mode not in ("auto", "native"):
             raise ValueError(f"tool_call_mode {self.tool_call_mode!r} in {CONFIG_PATH}: "
                              "use auto or native")
+        if not isinstance(self.mcp_servers, dict):
+            raise ValueError(f"mcp_servers in {CONFIG_PATH}: must be an object of server name -> spec")
+        if self.tool_call_format not in ("", "native", "qwen3_xml"):
+            raise ValueError(f"tool_call_format {self.tool_call_format!r} in {CONFIG_PATH}: "
+                             "use native or qwen3_xml (empty = catalog)")
         for name, minimum in self._INT_MINIMUMS:
             if not hasattr(self, name):
                 continue

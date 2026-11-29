@@ -33,9 +33,17 @@ from .tools.hints import env_facts
 # reply should cost one round's wall time, not four.
 PARALLEL_READ_TOOLS = frozenset({"read_file", "grep", "glob", "list_files"})
 READ_BATCH_WORKERS = 4
+# A later held-back note can differ from the one measured (its path and token
+# figure differ), so each reserved note gets this many tokens of headroom.
+DEFERRED_NOTE_SLACK_TOKENS = 16
 # Ollama's in-stream errors for a tool call it could not parse from the
 # model's output (qwen3 XML format, or JSON arguments).
-_TOOL_PARSE_ERROR = re.compile(r"^ollama: .*(XML syntax error|pars\w* tool call)", re.I | re.S)
+# "invalid tool call arguments" is the llama-server conversion failure Ollama
+# reported for Qwen3-Coder-Next (bake-off 2026-11-27); "could not parse tool
+# call" is xml_tools' own error, from either backend.
+_TOOL_PARSE_ERROR = re.compile(
+    r"^(ollama|openai backend): .*(XML syntax error|pars\w* tool call|invalid tool call)",
+    re.I | re.S)
 TOOL_PARSE_RETRIES = 2
 
 SYSTEM_PROMPT = """You are Wilbur, a coding agent working in a terminal on the user's machine.
@@ -508,7 +516,7 @@ class Agent:
                     result = f"{result}\n\n{TODO_PAIR_HINT}"
                     self.on_event("todo_pair_hint", {"calls": len(calls)})
                 message = self._tool_message(call, result)
-                if index and self._read_overflows_round(call, message):
+                if index and self._read_overflows_round(call, message, calls[index + 1:]):
                     # 2.62.0 compaction thrash (live W3, 2026-11-26): twelve
                     # parallel reads (~56.8k tokens) overflowed the budget, so
                     # the next round compacted them away before the model saw
@@ -1103,13 +1111,30 @@ class Agent:
     def _compact_budget(self) -> int:
         return int(self.config.num_ctx * self.config.compact_at) - self.config.reserve_output
 
-    def _read_overflows_round(self, call: ToolCall, message: dict[str, Any]) -> bool:
+    def _read_overflows_round(self, call: ToolCall, message: dict[str, Any],
+                              later_calls: list[ToolCall] = ()) -> bool:
         """True when this (not first) read of a round would push the prompt
         past the compaction budget, which would summarise the round's reads
-        away before the model ever reads them."""
+        away before the model ever reads them.
+
+        Room is kept for the held-back note of every later read in the round:
+        those notes are appended after this check, and without the reserve a
+        read admitted within a few tokens of the budget (16 in the 2.79.0 gate)
+        let the notes tip the next round into the compaction this guards
+        against."""
         if call.name not in PARALLEL_READ_TOOLS:
             return False  # writes and commands already ran: keep their result
-        return self._prompt_size() + estimate_tokens([message]) > self._compact_budget()
+        later_reads = sum(1 for later in later_calls if later.name in PARALLEL_READ_TOOLS)
+        reserve = later_reads * self._deferred_note_reserve(call, message)
+        return (self._prompt_size() + estimate_tokens([message]) + reserve
+                > self._compact_budget())
+
+    def _deferred_note_reserve(self, call: ToolCall, message: dict[str, Any]) -> int:
+        """Tokens kept for one later read's held-back note: this read's note
+        plus headroom, since a later note can carry another tool name and a
+        longer token figure."""
+        note = self._tool_message(call, self._deferred_read_note(message))
+        return estimate_tokens([note]) + DEFERRED_NOTE_SLACK_TOKENS
 
     def _deferred_read_note(self, message: dict[str, Any]) -> str:
         return (f"[Not shown: this result (~{estimate_tokens([message]):,} tokens) would push the "
